@@ -1,10 +1,26 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import {execFile} from 'node:child_process';
 import {WSClient} from '@wecom/aibot-node-sdk';
 import {WELCOME_FILE, BIND_FILE, BIND_MAX_FAILURES, RESTART_FILE, RESTART_NOTICE_TTL_MS} from './config.mjs';
 
 export const PENDING_MEDIA_TTL_MS = 5 * 60 * 1000;
+export const TEXT_COALESCE_MS = 600;
+export const MEDIA_TAIL_MS = 300;
+export const MAX_COALESCE_MS = 2000;
+export const KICK_RETRY_DELAYS_MS = [10_000, 30_000];
+export const KICK_STABLE_MS = 60_000;
+
+export function notifyDesktop(title, body) {
+  if (process.platform !== 'darwin') return;
+  try {
+    execFile('osascript', [
+      '-e', 'on run argv\ndisplay notification (item 1 of argv) with title (item 2 of argv)\nend run',
+      '--', String(body || ''), String(title || ''),
+    ], {timeout: 5000}, () => {});
+  } catch {}
+}
 export const MARKDOWN_MAX_BYTES = 20_000;
 // 企微回调侧上限。官方文档（开发者中心「接收消息」）表述为「仅支持 100M 大小以内的文件
 // 与视频回调」，未给出精确字节定义；本项目按 100 MiB（104,857,600 字节）实现。
@@ -133,11 +149,24 @@ export const BIND_CARD = {
 };
 export const BIND_HINT = '尚未绑定。请在电脑 Pi 执行 `/remote bind`，把显示的 6 位绑定码发到这里。';
 export class WeComTransport {
-  constructor({config, dir, onMessage, onCard, onBind = () => {}, log = () => {}, client}) {
+  constructor({
+    config, dir, onMessage, onCard, onBind = () => {}, log = () => {}, client,
+    kickRetryDelays = KICK_RETRY_DELAYS_MS, kickStableMs = KICK_STABLE_MS, onKickExhausted = null,
+    textCoalesceMs = TEXT_COALESCE_MS, mediaTailMs = MEDIA_TAIL_MS, maxCoalesceMs = MAX_COALESCE_MS,
+    shouldCoalesceText = () => true,
+  }) {
     this.config = config; this.dir = dir; this.log = log; this.onBind = onBind;
     this.onMessage = onMessage; this.onCard = onCard;
+    this.kickRetryDelays = Array.isArray(kickRetryDelays) ? kickRetryDelays : [];
+    this.kickStableMs = kickStableMs;
+    this.onKickExhausted = onKickExhausted;
+    this.textCoalesceMs = textCoalesceMs;
+    this.mediaTailMs = mediaTailMs;
+    this.maxCoalesceMs = maxCoalesceMs;
+    this.shouldCoalesceText = shouldCoalesceText;
+    this.kickAttempts = 0; this.kickRetryTimer = null; this.kickStableTimer = null; this.fatalError = '';
     this.connected = false; this.reason = '未连接'; this.working = false;
-    this.sequence = 0; this.closed = false; this.inbound = Promise.resolve(); this.pendingMedia = [];
+    this.sequence = 0; this.closed = false; this.inbound = Promise.resolve(); this.pendingMedia = []; this.openTextSlot = null;
     this.outDir = path.join(dir, 'outbox'); fs.mkdirSync(this.outDir, {recursive: true, mode: 0o700});
     this.markdownDir = path.join(dir, 'markdown'); fs.mkdirSync(this.markdownDir, {recursive: true, mode: 0o700});
     this.cardsFile = path.join(dir, 'cards.json'); this.cards = new Map();
@@ -152,17 +181,56 @@ export class WeComTransport {
     this.welcomeFile = path.join(dir, WELCOME_FILE);
     this.restartFile = path.join(dir, RESTART_FILE);
     this.client.on('authenticated', () => {
-      this.connected = true; this.reason = this.bound() ? '已连接' : '已连接，待绑定验证';
+      clearTimeout(this.kickRetryTimer); this.kickRetryTimer = null;
+      this.connected = true; this.fatalError = '';
+      this.reason = this.bound() ? '已连接' : '已连接，待绑定验证';
+      if (this.kickAttempts > 0) {
+        this.log(`企微重连成功（第 ${this.kickAttempts} 次自愈重试）`);
+        clearTimeout(this.kickStableTimer);
+        this.kickStableTimer = setTimeout(() => {
+          this.kickStableTimer = null;
+          this.kickAttempts = 0;
+        }, this.kickStableMs);
+        this.kickStableTimer.unref?.();
+      }
       if (this.bound())
         this.greetOnce();
       void this.flush();
     });
-    this.client.on('disconnected', () => {this.connected = false; this.reason = '连接断开，等待重连';});
-    this.client.on('reconnecting', () => {this.connected = false; this.reason = '重连中';});
+    this.client.on('disconnected', () => {
+      this.connected = false;
+      clearTimeout(this.kickStableTimer); this.kickStableTimer = null;
+      if (!this.fatalError && !this.kickRetryTimer) this.reason = '连接断开，等待重连';
+    });
+    this.client.on('reconnecting', () => {
+      this.connected = false;
+      if (!this.fatalError && !this.kickRetryTimer) this.reason = '重连中';
+    });
     this.client.on('error', () => {this.reason = '连接或鉴权错误，请运行 /remote 查看';});
     this.client.on('event.disconnected_event', () => {
-      this.connected = false; this.reason = '机器人被其他连接占用，请停用重复连接后重启';
-      this.client.disconnect(); // Do not enter a bot takeover loop.
+      this.connected = false;
+      clearTimeout(this.kickStableTimer); this.kickStableTimer = null;
+      clearTimeout(this.kickRetryTimer); this.kickRetryTimer = null;
+      this.client.disconnect(); // Stop current socket immediately.
+      if (this.closed || this.draining) return;
+      if (this.kickAttempts < this.kickRetryDelays.length) {
+        const delay = this.kickRetryDelays[this.kickAttempts++];
+        const secs = Math.max(1, Math.round(delay / 1000));
+        this.reason = `连接被服务端断开，${secs} 秒后重试（${this.kickAttempts}/${this.kickRetryDelays.length}）`;
+        this.log(`收到企微 disconnected_event，${secs} 秒后尝试重连（${this.kickAttempts}/${this.kickRetryDelays.length}）`);
+        this.kickRetryTimer = setTimeout(() => {
+          this.kickRetryTimer = null;
+          if (this.closed || this.draining) return;
+          this.reason = '重连中';
+          this.client.connect();
+        }, delay);
+        this.kickRetryTimer.unref?.();
+        return;
+      }
+      this.fatalError = '机器人被其他连接占用，请停用重复连接后重启';
+      this.reason = this.fatalError;
+      this.log(this.fatalError);
+      try { this.onKickExhausted?.(this.fatalError); } catch {}
     });
     this.client.on('message', frame => this.accept(frame));
     this.client.on('event.template_card_event', frame => this.accept(frame, true));
@@ -259,8 +327,75 @@ export class WeComTransport {
     this.timer = setInterval(() => void this.flush(), 5000); this.timer.unref();
   }
   /** Shutdown: refuse new inbound immediately, keep the socket only to flush replies already queued. */
-  drain() {this.draining = true; this.markRestartPending();}
-  stop() {this.closed = true; clearInterval(this.timer); clearTimeout(this.ackTimer); this.client.disconnect(); this.connected = false;}
+  drain() {
+    this.draining = true;
+    this.openTextSlot?.close();
+    clearTimeout(this.kickRetryTimer); this.kickRetryTimer = null;
+    clearTimeout(this.kickStableTimer); this.kickStableTimer = null;
+    this.markRestartPending();
+  }
+  stop() {
+    this.closed = true;
+    this.openTextSlot?.close();
+    clearInterval(this.timer); clearTimeout(this.ackTimer);
+    clearTimeout(this.kickRetryTimer); this.kickRetryTimer = null;
+    clearTimeout(this.kickStableTimer); this.kickStableTimer = null;
+    this.client.disconnect();
+    this.connected = false;
+  }
+  createTextSlot() {
+    const transport = this;
+    const slot = {
+      absorbed: [],
+      closed: false,
+      waiting: false,
+      startedAt: 0,
+      timer: null,
+      resolve: null,
+      absorb(prepared, at) {
+        if (this.closed) return;
+        this.absorbed.push({prepared, at});
+        if (!this.waiting) return;
+        clearTimeout(this.timer);
+        const remaining = Math.max(0, transport.maxCoalesceMs - (Date.now() - this.startedAt));
+        const delay = Math.min(transport.mediaTailMs, remaining);
+        if (delay <= 0) {
+          this.close();
+          return;
+        }
+        this.timer = setTimeout(() => this.close(), delay);
+        this.timer.unref?.();
+      },
+      close() {
+        if (this.closed) return;
+        this.closed = true;
+        this.waiting = false;
+        clearTimeout(this.timer);
+        this.timer = null;
+        if (transport.openTextSlot === this) transport.openTextSlot = null;
+        const done = this.resolve;
+        this.resolve = null;
+        done?.();
+      },
+      wait() {
+        if (this.closed) return Promise.resolve();
+        return new Promise(resolve => {
+          this.waiting = true;
+          this.startedAt = Date.now();
+          this.resolve = resolve;
+          const initial = this.absorbed.length ? transport.mediaTailMs : transport.textCoalesceMs;
+          const delay = Math.min(initial, transport.maxCoalesceMs);
+          if (delay <= 0) {
+            this.close();
+            return;
+          }
+          this.timer = setTimeout(() => this.close(), delay);
+          this.timer.unref?.();
+        });
+      },
+    };
+    return slot;
+  }
   status() {return {connected: this.connected, reason: this.reason, bound: this.bound(), pending: this.queueFiles().length};}
   rememberCard(card) {
     if (!card?.task_id || card.card_type !== 'vote_interaction') return;
@@ -371,12 +506,29 @@ export class WeComTransport {
       return;
     }
     // ACK card clicks immediately, independently of slow history scans/new processes.
-    if (card) void this.client.updateTemplateCard(frame,
-      disabledSelectionCard(body.event, this.cards.get(cardEvent(body.event).task_id)))
-      .catch(() => this.log('卡片更新失败，继续处理选择'));
+    if (card) {
+      this.openTextSlot?.close();
+      void this.client.updateTemplateCard(frame,
+        disabledSelectionCard(body.event, this.cards.get(cardEvent(body.event).task_id)))
+        .catch(() => this.log('卡片更新失败，继续处理选择'));
+    }
+    const parts = card ? null : messageParts(frame.body);
     // Download immediately: URLs expire in five minutes, command queue can be slow.
     const prepared = card ? null : this.prepare(frame.body).then(value => ({value}), () => ({error: true}));
+    if (!card && !parts.text && parts.media.length && this.openTextSlot && !this.openTextSlot.closed) {
+      this.openTextSlot.absorb(prepared, now);
+      return;
+    }
+    let slot = null;
+    if (!card) {
+      this.openTextSlot?.close();
+      if (parts.text && !parts.media.length && this.textCoalesceMs > 0 && this.shouldCoalesceText(parts.text)) {
+        slot = this.createTextSlot();
+        this.openTextSlot = slot;
+      }
+    }
     this.inbound = this.inbound.then(async () => {
+      if (this.closed) return;
       if (card) {
         const event = cardEvent(frame.body.event);
         const reply = await this.onCard({taskId: event.task_id, optionId: selectedIds(event)[0], optionIds: selectedIds(event), eventKey: event.event_key});
@@ -407,19 +559,51 @@ export class WeComTransport {
         return;
       }
       clearTimeout(this.ackTimer);
+      if (slot) {
+        await slot.wait();
+        if (this.closed) return;
+      }
+      let absorbedMedia = [];
+      if (slot?.absorbed.length) {
+        const absorbedResults = await Promise.all(slot.absorbed.map(item => item.prepared));
+        if (absorbedResults.some(item => item.error)) {
+          for (const item of absorbedResults) {
+            if (!item.error) {
+              for (const m of item.value.media) {
+                try {fs.unlinkSync(m.local);}
+                catch (error) {if (error?.code !== 'ENOENT') this.log('失败批次附件回滚失败，请检查收件目录');}
+              }
+            }
+          }
+          await this.send('附件下载失败，本条消息未投递，请重新发送。');
+          return;
+        }
+        absorbedMedia = absorbedResults.flatMap((item, idx) =>
+          item.value.media.map(m => ({...m, at: slot.absorbed[idx].at})));
+      }
       if (this.ackNotice) {await this.send(this.ackNotice); this.ackNotice = '';}
       if (!text) {
         await this.send([expiryNotice, '暂不支持这类消息，请发送文字、图片、文件或语音。'].filter(Boolean).join('\n')); return;
       }
       if (expiryNotice) await this.send(expiryNotice);
-      const files = [...this.pendingMedia, ...media];
-      if (files.length > MAX_ATTACHMENTS) {await this.send(`一次最多处理 ${MAX_ATTACHMENTS} 个附件，请减少附件后重试。`); return;}
+      const files = [...this.pendingMedia, ...media, ...absorbedMedia];
+      if (files.length > MAX_ATTACHMENTS) {
+        for (const m of absorbedMedia) {
+          try {fs.unlinkSync(m.local);}
+          catch (error) {if (error?.code !== 'ENOENT') this.log('失败批次附件回滚失败，请检查收件目录');}
+        }
+        await this.send(`一次最多处理 ${MAX_ATTACHMENTS} 个附件，请减少附件后重试。`);
+        return;
+      }
       const ack = {media: false};
       // Quoted text is used only to route the reply to the quoted session, never forwarded to Pi.
       const quote = body.quote?.msgtype === 'text' ? String(body.quote.text?.content || '') : '';
       const reply = await this.onMessage(text, files, ack, {quote});
       if (ack.media) this.pendingMedia = [];
-      else if (media.length) this.pendingMedia.push(...media.map(item => ({...item, at: now})));
+      else if (media.length || absorbedMedia.length) {
+        this.pendingMedia.push(...media.map(item => ({...item, at: now})), ...absorbedMedia);
+        this.pendingMedia = this.pendingMedia.slice(-MAX_ATTACHMENTS);
+      }
       await this.send(reply);
     }).catch(async () => {this.log('入站处理失败'); await this.send('电脑端处理失败；消息可能未投递，请查询状态后重试。');});
   }

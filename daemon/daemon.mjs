@@ -11,7 +11,7 @@ import { spawn, execFile } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { loadConfig, statusKeyAllowed, RUN_DIR, VERSION, diskVersion, validateCredentials, ensureToken, saveOwner } from "./config.mjs";
 import { resolveTerminal } from "./terminals.mjs";
-import { WeComTransport, MAX_ATTACHMENT_BYTES } from "./wecom.mjs";
+import { WeComTransport, MAX_ATTACHMENT_BYTES, notifyDesktop } from "./wecom.mjs";
 import { loadAliases } from "./aliases.mjs";
 import { artAllowed, scanArtifacts as scanSessionArtifacts } from "./artifacts.mjs";
 import { readLastTurn } from "./recap.mjs";
@@ -3602,8 +3602,16 @@ async function handleHttp(req, res) {
     }
     return json(res, 404, { error: "not found" });
 }
+function shouldCoalesceText(text) {
+    const p = parseCmd(text);
+    if (!p)
+        return true;
+    return p.cmd === "n" || p.cmd === "nb" || (/^\d+$/.test(p.cmd) && Boolean(p.rest));
+}
 transport = new WeComTransport({ config: CFG, dir: DIR, log,
-    onMessage: handleCommand, onCard: handleCardCallback, onBind: saveOwner });
+    onMessage: handleCommand, onCard: handleCardCallback, onBind: saveOwner,
+    shouldCoalesceText,
+    onKickExhausted: msg => notifyDesktop("Pi Remote 已断开", msg) });
 server.on("error", error => { log(`监听失败 ${error.code}`); transport.stop(); process.exit(1); });
 server.listen(PORT, HOST, () => {
     transport.start();
