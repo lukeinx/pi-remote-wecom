@@ -1,3 +1,7 @@
+import {Metrics} from './operations.mjs';
+import {lookup as dnsLookup} from 'node:dns/promises';
+import {networkInterfaces} from 'node:os';
+import {Inbox, withDownloadSlot} from './inbox.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -5,6 +9,12 @@ import {execFile} from 'node:child_process';
 import {WSClient} from '@wecom/aibot-node-sdk';
 import {WELCOME_FILE, BIND_FILE, BIND_MAX_FAILURES, RESTART_FILE, RESTART_NOTICE_TTL_MS} from './config.mjs';
 
+function localNetwork() {
+  try {
+    return Object.values(networkInterfaces()).flat().filter(x => x && !x.internal)
+      .map(x => x.address).sort().join(',');
+  } catch { return ''; }
+}
 export const PENDING_MEDIA_TTL_MS = 5 * 60 * 1000;
 export const TEXT_COALESCE_MS = 600;
 export const MEDIA_TAIL_MS = 300;
@@ -153,9 +163,17 @@ export class WeComTransport {
     config, dir, onMessage, onCard, onBind = () => {}, log = () => {}, client,
     kickRetryDelays = KICK_RETRY_DELAYS_MS, kickStableMs = KICK_STABLE_MS, onKickExhausted = null,
     textCoalesceMs = TEXT_COALESCE_MS, mediaTailMs = MEDIA_TAIL_MS, maxCoalesceMs = MAX_COALESCE_MS,
+    recoveryKey = () => '', lookup = dnsLookup, mayReconnect = () => true,
+    isPriorityCard = () => false, isPriorityMessage = () => false,
     shouldCoalesceText = () => true,
   }) {
+    this.recoveryKey = recoveryKey;
+    this.lookup = lookup;
+    this.mayReconnect = mayReconnect;
+    this.lastTick = Date.now();
+    this.network = localNetwork();
     this.config = config; this.dir = dir; this.log = log; this.onBind = onBind;
+    this.metrics = new Metrics(dir);
     this.onMessage = onMessage; this.onCard = onCard;
     this.kickRetryDelays = Array.isArray(kickRetryDelays) ? kickRetryDelays : [];
     this.kickStableMs = kickStableMs;
@@ -163,6 +181,8 @@ export class WeComTransport {
     this.textCoalesceMs = textCoalesceMs;
     this.mediaTailMs = mediaTailMs;
     this.maxCoalesceMs = maxCoalesceMs;
+    this.inflightPriority = new Set();
+    this.isPriorityCard = isPriorityCard; this.isPriorityMessage = isPriorityMessage;
     this.shouldCoalesceText = shouldCoalesceText;
     this.kickAttempts = 0; this.kickRetryTimer = null; this.kickStableTimer = null; this.fatalError = '';
     this.connected = false; this.reason = '未连接'; this.working = false;
@@ -181,7 +201,22 @@ export class WeComTransport {
     this.welcomeFile = path.join(dir, WELCOME_FILE);
     this.restartFile = path.join(dir, RESTART_FILE);
     this.client.on('authenticated', () => {
+      if (this.closed) return;
+      if (this.offlineAt) {
+        this.log(`企微恢复，断开 ${Math.max(0, Date.now() - this.offlineAt)}ms，错误 ${this.failures || 0} 次`);
+        this.retryAfterReconnect = true;
+      }
+      this.network = localNetwork();
+      this.lastTick = Date.now();
+      this.dnsFailed = this.authBlocked = false;
+      this.offlineAt = this.failures = 0;
+      this.failureKind = '';
+      try { this.recoverInbox(); } catch { this.log('入站记录读取失败'); }
       clearTimeout(this.kickRetryTimer); this.kickRetryTimer = null;
+      if (this.lostAt) {
+        this.metrics.record('connected', null, {reconnect: Math.max(0, Date.now() - this.lostAt)});
+        this.lostAt = 0;
+      }
       this.connected = true; this.fatalError = '';
       this.reason = this.bound() ? '已连接' : '已连接，待绑定验证';
       if (this.kickAttempts > 0) {
@@ -198,6 +233,11 @@ export class WeComTransport {
       void this.flush();
     });
     this.client.on('disconnected', () => {
+      if (!this.closed && !this.lostAt) {
+        this.lostAt = Date.now();
+        this.metrics.record('disconnect');
+      }
+      this.offlineAt ||= Date.now();
       this.connected = false;
       clearTimeout(this.kickStableTimer); this.kickStableTimer = null;
       if (!this.fatalError && !this.kickRetryTimer) this.reason = '连接断开，等待重连';
@@ -206,7 +246,10 @@ export class WeComTransport {
       this.connected = false;
       if (!this.fatalError && !this.kickRetryTimer) this.reason = '重连中';
     });
-    this.client.on('error', () => {this.reason = '连接或鉴权错误，请运行 /remote 查看';});
+    this.client.on('error', error => {
+      if (!this.fatalError && !this.kickRetryTimer) this.reason = '连接或鉴权错误';
+      this.noteFailure(error);
+    });
     this.client.on('event.disconnected_event', () => {
       this.connected = false;
       clearTimeout(this.kickStableTimer); this.kickStableTimer = null;
@@ -322,9 +365,86 @@ export class WeComTransport {
     // Owner is set now, so the durable outbox applies; card failure falls back to the plain text.
     await this.send({card: {...BIND_CARD, task_id: `bind_${Date.now()}`}, fallback: BIND_DONE});
   }
+  noteFailure(error) {
+    const code = String(error?.code || error?.errcode || '');
+    const auth = code === 'WS_AUTH_FAILURE_EXHAUSTED' || error?.name === 'WSAuthFailureError';
+    if (auth || /Authentication failed/i.test(error?.message || '')) this.authBlocked = true;
+    if (auth) {
+      this.connected = false;
+      this.fatalError = this.reason = '企微认证失败，请核对 BotID 和 Secret';
+    }
+    const dns = code === 'ENOTFOUND' || code === 'EAI_AGAIN';
+    if (dns) this.dnsFailed = true;
+    const kind = this.authBlocked ? '认证' : dns ? 'DNS' : '网络或连接';
+    if (auth || kind !== this.failureKind) this.log(auth ? '企微认证失败 WS_AUTH_FAILURE_EXHAUSTED' : '企微' + kind + '异常');
+    this.failureKind = kind;
+    this.failures = (this.failures || 0) + 1;
+    this.offlineAt ||= Date.now();
+  }
+  async checkLink(now = Date.now()) {
+    const woke = now - this.lastTick > 45000;
+    this.lastTick = now;
+    const blocked = () => this.closed || this.draining || this.authBlocked || this.fatalError ||
+      this.kickRetryTimer || !this.mayReconnect();
+    if (blocked() || this.probing || (this.connected && !woke)) return;
+    let retry = woke;
+    if (!this.connected && this.offlineAt) {
+      const network = localNetwork();
+      retry ||= Boolean(network && network !== this.network);
+      this.network = network;
+      if (!retry && this.dnsFailed) {
+        this.probing = true;
+        try {
+          const host = new URL(this.config.wsUrl || 'wss://openws.work.weixin.qq.com').hostname;
+          await this.lookup(host);
+          if (!this.dnsFailed || this.connected) return;
+          retry = true;
+        } catch { return; }
+        finally { this.probing = false; }
+      }
+    }
+    if (!retry || blocked() || (this.client.isConnected && !woke) ||
+        now - (this.lastReconnect || 0) < 5000) return;
+    this.lastReconnect = now;
+    this.dnsFailed = false;
+    this.connected = false;
+    this.offlineAt ||= Date.now();
+    this.log('检测到唤醒或网络恢复，重连企微');
+    this.client.disconnect();
+    if (!blocked()) this.client.connect();
+  }
   start() {
+    this.linkTimer = setInterval(() => {
+      void this.checkLink().catch(() => this.log('网络恢复检查失败'));
+    }, 1500);
+    this.linkTimer.unref();
     this.client.connect();
-    this.timer = setInterval(() => void this.flush(), 5000); this.timer.unref();
+    this.timer = setInterval(() => {
+      try { this.sweepMedia(); } catch { this.log('清理过期附件失败'); }
+      void this.flush();
+    }, 5000);
+    this.timer.unref();
+  }
+  /** 等待串行入站队列与所有并发高优任务完成（用于优雅退出前确保回复已入发件箱）。 */
+  async waitIdle() {
+    while (true) {
+      const pending = [this.inbound, ...this.inflightPriority];
+      await Promise.allSettled(pending);
+      if (this.inflightPriority.size === 0) break;
+    }
+  }
+  runPriority(task) {
+    const p = Promise.resolve()
+      .then(task)
+      .catch(async () => {
+        this.log('高优入站处理失败');
+        await this.send('电脑端处理失败；请查询状态后重试。');
+      })
+      .finally(() => {
+        this.inflightPriority.delete(p);
+      });
+    this.inflightPriority.add(p);
+    return p;
   }
   /** Shutdown: refuse new inbound immediately, keep the socket only to flush replies already queued. */
   drain() {
@@ -334,15 +454,22 @@ export class WeComTransport {
     clearTimeout(this.kickStableTimer); this.kickStableTimer = null;
     this.markRestartPending();
   }
+  canUpgrade() {
+    return this.connected && !this.closed && !this.draining && !this.working &&
+      !this.inflightPriority.size && !this.journal?.entries.size && !this.journal?.runs.size &&
+      !this.pendingMedia.length && !this.queueFiles().length;
+  }
   stop() {
+    this.metrics.flush();
     this.closed = true;
     this.openTextSlot?.close();
-    clearInterval(this.timer); clearTimeout(this.ackTimer);
+    clearInterval(this.linkTimer); clearInterval(this.timer); clearTimeout(this.ackTimer);
     clearTimeout(this.kickRetryTimer); this.kickRetryTimer = null;
     clearTimeout(this.kickStableTimer); this.kickStableTimer = null;
     this.client.disconnect();
     this.connected = false;
   }
+  // Keep the bounded coalescing timer alive while inbound awaits it. drain/stop closes it early.
   createTextSlot() {
     const transport = this;
     const slot = {
@@ -352,9 +479,9 @@ export class WeComTransport {
       startedAt: 0,
       timer: null,
       resolve: null,
-      absorb(prepared, at) {
+      absorb(prepared, at, id) {
         if (this.closed) return;
-        this.absorbed.push({prepared, at});
+        this.absorbed.push({prepared, at, id});
         if (!this.waiting) return;
         clearTimeout(this.timer);
         const remaining = Math.max(0, transport.maxCoalesceMs - (Date.now() - this.startedAt));
@@ -364,7 +491,6 @@ export class WeComTransport {
           return;
         }
         this.timer = setTimeout(() => this.close(), delay);
-        this.timer.unref?.();
       },
       close() {
         if (this.closed) return;
@@ -390,7 +516,6 @@ export class WeComTransport {
             return;
           }
           this.timer = setTimeout(() => this.close(), delay);
-          this.timer.unref?.();
         });
       },
     };
@@ -426,51 +551,163 @@ export class WeComTransport {
     if (packet.card) steps.push({kind: 'card', card: nativeCard(packet.card), fallback: packet.fallback});
     else steps.push(...markdownSteps(packet.text || '', this.markdownDir));
     if (packet.file) steps.push({kind: 'file', file: packet.file});
-    writeJson(file, {recipient: this.config.ownerUserId, steps, cursor: 0, attempts: 0});
+    writeJson(file, {recipient: this.config.ownerUserId, steps, cursor: 0, attempts: 0, trace: this.metrics.packet()});
     void this.flush(); return Promise.resolve(true); // true means durably queued, not server-delivered.
   }
-  async flush() {
-    if (!this.connected || this.closed || this.working) return;
+  flush() {
+    if (!this.connected || this.closed) return Promise.resolve();
+    if (this.working) {
+      this.flushMore = true;
+      return this.flushing;
+    }
     this.working = true;
+    this.flushing = this.drainOutbox();
+    return this.flushing;
+  }
+  async drainOutbox() {
     try {
-      for (const name of this.queueFiles()) {
-        if (!this.connected || this.closed) break;
-        const file = path.join(this.outDir, name);
-        const packet = JSON.parse(fs.readFileSync(file, 'utf8'));
-        if (packet.recipient !== this.config.ownerUserId) continue; // never reroute old owner's results
-        if (packet.retryAt > Date.now()) break;
-        try {
-          for (; packet.cursor < packet.steps.length; packet.cursor++) {
-            const step = packet.steps[packet.cursor];
-            if (step.kind === 'text') await this.client.sendMessage(packet.recipient, {msgtype: 'markdown', markdown: {content: step.text}});
-            if (step.kind === 'card') {
-              try {
-                await this.client.sendMessage(packet.recipient, {msgtype: 'template_card', template_card: step.card});
-                this.rememberCard(step.card);
-              }
-              catch (e) {
-                // errcode/errmsg only: never log card body, recipient or credentials.
-                this.log(`卡片发送失败 type=${step.card?.card_type} errcode=${e?.errcode ?? '-'} errmsg=${String(e?.errmsg ?? e?.message ?? '').slice(0, 200)}`);
-                if (!step.fallback || !this.connected) throw e;
-                // Save the downgrade before sending. Raw card JSON is never shown to the user.
-                packet.steps.splice(packet.cursor, 1, ...markdownSteps(step.fallback, this.markdownDir));
-                writeJson(file, packet); packet.cursor--; continue;
-              }
-            }
-            if (step.kind === 'file') {
-              const media = await this.client.uploadMedia(fs.readFileSync(step.file), {type: 'file', filename: path.basename(step.file)});
-              await this.client.sendMediaMessage(packet.recipient, 'file', media.media_id);
-            }
-            writeJson(file, {...packet, cursor: packet.cursor + 1});
+      do {
+        this.flushMore = false;
+        const retryNow = this.retryAfterReconnect;
+        this.retryAfterReconnect = false;
+        for (const name of this.queueFiles()) {
+          if (!this.connected || this.closed) break;
+          const file = path.join(this.outDir, name);
+          let packet;
+          try {
+            packet = JSON.parse(fs.readFileSync(file, 'utf8'));
+            if (!Array.isArray(packet?.steps) || !Number.isInteger(packet.cursor) ||
+                packet.cursor < 0 || packet.cursor > packet.steps.length ||
+                packet.steps.some(step => !['text','file','card'].includes(step?.kind)))
+              throw new SyntaxError('invalid packet');
+          } catch (error) {
+            if (error instanceof SyntaxError) {
+              fs.renameSync(file, file + '.invalid');
+              this.log('已隔离损坏的发件记录');
+            } else if (error.code !== 'ENOENT') this.log('无法读取发件记录');
+            continue;
           }
-          fs.unlinkSync(file);
-        } catch {
-          packet.attempts++; packet.retryAt = Date.now() + Math.min(300000, 2000 * 2 ** Math.min(packet.attempts, 7));
-          writeJson(file, packet); this.log('企微发送失败，已保留待重试'); break;
+          if (packet.recipient !== this.config.ownerUserId) continue; // never reroute old owner's results
+          if (!retryNow && packet.retryAt > Date.now()) continue;
+          const sendStarted = Date.now();
+          try {
+            for (; packet.cursor < packet.steps.length; packet.cursor++) {
+              const step = packet.steps[packet.cursor];
+              if (step.kind === 'text') await this.client.sendMessage(packet.recipient, {msgtype: 'markdown', markdown: {content: step.text}});
+              if (step.kind === 'card') {
+                try {
+                  await this.client.sendMessage(packet.recipient, {msgtype: 'template_card', template_card: step.card});
+                  this.rememberCard(step.card);
+                }
+                catch (e) {
+                  // errcode/errmsg only: never log card body, recipient or credentials.
+                  this.log(`卡片发送失败 type=${step.card?.card_type} errcode=${e?.errcode ?? '-'} errmsg=${String(e?.errmsg ?? e?.message ?? '').slice(0, 200)}`);
+                  if (!step.fallback || !this.connected) throw e;
+                  // Save the downgrade before sending. Raw card JSON is never shown to the user.
+                  packet.steps.splice(packet.cursor, 1, ...markdownSteps(step.fallback, this.markdownDir));
+                  writeJson(file, packet); packet.cursor--; continue;
+                }
+              }
+              if (step.kind === 'file') {
+                let buffer;
+                try {
+                  const stat = await fs.promises.stat(step.file);
+                  if (!stat.isFile()) throw Object.assign(new Error('not a file'), {code: 'EISDIR'});
+                  if (stat.size > 50 * 1024 * 1024) throw Object.assign(new Error('upload limit'), {code: 'EFBIG'});
+                  buffer = await fs.promises.readFile(step.file);
+                } catch (error) {
+                  if (!['ENOENT','ENOTDIR','EISDIR','EACCES','EPERM','EFBIG','ERR_INVALID_ARG_TYPE'].includes(error.code)) throw error;
+                  const text = error.code === 'EFBIG' ? '附件超过 50 MiB，请在电脑查看。' : '附件已不存在或无法读取，请回到电脑检查后重新发送。';
+                  packet.steps[packet.cursor] = {kind: 'text', text};
+                  writeJson(file, packet); packet.cursor--; continue;
+                }
+                const media = await this.client.uploadMedia(buffer, {type: 'file', filename: path.basename(step.file)});
+                await this.client.sendMediaMessage(packet.recipient, 'file', media.media_id);
+              }
+              writeJson(file, {...packet, cursor: packet.cursor + 1});
+            }
+            fs.unlinkSync(file);
+            this.metrics.ack(packet, sendStarted, true);
+          } catch {
+            this.metrics.ack(packet, sendStarted, false);
+            packet.attempts++; packet.retryAt = Date.now() + Math.min(300000, 2000 * 2 ** Math.min(packet.attempts, 7));
+            writeJson(file, packet); this.log('企微发送失败，已保留待重试');
+          }
         }
-      }
+      } while (this.flushMore && this.connected && !this.closed);
     } catch {this.log('发件箱读写失败，请检查运行目录');}
     finally {this.working = false;}
+  }
+  recoverInbox() {
+    if (this.journal || !this.bound() || this.closed) return;
+    const journal = this.journal = new Inbox(this.dir, this.config);
+    const root = path.resolve(this.config.inboxDir?.replace(/^~(?=\/|$)/, process.env.HOME) || path.join(this.dir, 'inbox'));
+    this.pendingMedia = journal.media.filter(m => m?.local && path.dirname(m.local) === root &&
+      /^[a-f0-9-]{36}-/.test(path.basename(m.local)) && Number.isFinite(m.at));
+    if (journal.damaged) void this.send('上次的入站记录损坏，已隔离。请查看会话，核对上次的消息。');
+    if (journal.runs.size) {
+      void this.send(`重启前有 ${journal.runs.size} 个手机任务未确认结束，请查看会话，避免重复执行。`);
+      journal.runs.clear();
+      journal.save();
+    }
+    const entries = [...journal.entries];
+    if (entries.length) {
+      for (const [id, e] of entries) this.seen.set(id, e.at);
+      writeJson(this.seenFile, [...this.seen]);
+      this.inbound = this.inbound.then(async () => {
+        for (const [id, entry] of entries) {
+          if (this.closed) return;
+          if (entries.length === 1 && entry.text && !entry.started && !this.pendingMedia.length &&
+              Date.now() - entry.at < PENDING_MEDIA_TTL_MS && this.recoveryKey(entry.text) === entry.route) {
+            journal.begin(id);
+            try { await this.send(await this.onMessage(entry.text, [], {media: false}, {quote: ''})); }
+            catch { await this.send('重启后投递状态不确定，请先查看会话再决定是否重发。'); }
+          } else {
+            await this.send(entry.started ? '上次有一条消息的执行状态不确定，未重复提交，请查看会话。'
+              : '重启时有一条消息尚未投递，无法确认附件或目标，请重新发送。');
+          }
+          journal.finish(id);
+        }
+      }).catch(() => this.log('恢复入站消息失败，已保留记录'));
+    }
+  }
+  // Keep a count of accepted but unfinished work, without retaining the prompt.
+  trackRun(run) {
+    if (!this.journal || this.closed || !run || run.settled) return;
+    this.tracked ||= new WeakSet();
+    if (this.tracked.has(run)) return;
+    this.tracked.add(run);
+    this.metrics.accepted(run);
+    const id = crypto.randomUUID();
+    this.journal.runs.add(id);
+    try { this.journal.save(); } catch { this.log('未能记录运行状态'); }
+    void run.wait().then(() => {
+      if (this.closed) return;
+      this.journal.runs.delete(id);
+      this.journal.save();
+    }).catch(() => this.log('未能更新运行状态'));
+  }
+  sweepMedia(now = Date.now()) {
+    // Never delete a file while a handler may be delivering it.
+    if (this.closed || !this.journal || this.journal.entries.size || !this.pendingMedia.length) return;
+    const count = this.expirePendingMedia(now);
+    if (!count) return;
+    this.expiredCount = (this.expiredCount || 0) + count;
+    this.journal.media = this.pendingMedia.slice();
+    this.journal.save();
+  }
+  async download(item, dir, owned) {
+    const url = new URL(item.url);
+    if (url.protocol !== 'https:') throw new Error('invalid media URL');
+    const {buffer, filename} = await this.client.downloadFile(item.url, item.aeskey);
+    if (buffer.length > MAX_ATTACHMENT_BYTES) throw new Error('attachment too large');
+    const name = (filename || (item.kind === 'image' ? '图片.png' : '附件.bin')).replace(/[\p{Cc}\p{Cf}/\\]/gu, '_').slice(0, 100);
+    const local = path.join(dir, crypto.randomUUID() + '-' + name);
+    const file = await fs.promises.open(local, 'wx', 0o600);
+    owned.add(local);
+    try { await file.writeFile(buffer); }
+    finally { await file.close(); }
+    return {local, name, kind: item.kind, bytes: buffer.length};
   }
   accept(frame, card = false) {
     if (this.closed || this.draining) return;
@@ -487,12 +724,27 @@ export class WeComTransport {
     if (!allowed && !binding) return;
     const id = frame.body?.msgid;
     if (typeof id !== 'string' || !id) return;
+    if (!binding) {
+      try { this.recoverInbox(); }
+      catch { this.log('入站记录读取失败'); return; }
+    }
     const now = Date.now();
     for (const [key, at] of this.seen) if (now - at > 86400000) this.seen.delete(key);
     if (this.seen.has(id)) return;
+    if (!binding) {
+      const input = card || body.quote ? null : messageParts(body);
+      const text = input && !input.media.length ? input.text : '';
+      try { this.journal.receive(id, now, text, text ? this.recoveryKey(text) : null); }
+      catch { this.log('入站记录写入失败，未执行'); return; }
+    }
     this.seen.set(id, now);
     if (this.seen.size > 10000) this.seen.delete(this.seen.keys().next().value);
-    writeJson(this.seenFile, [...this.seen]);
+    try { writeJson(this.seenFile, [...this.seen]); }
+    catch {
+      this.seen.delete(id);
+      this.log('去重记录写入失败，未执行');
+      return;
+    }
     if (binding) {
       // Never download attachments or reach Pi before an owner exists. Re-check inside the queue:
       // an earlier queued message may have bound someone meanwhile.
@@ -505,18 +757,49 @@ export class WeComTransport {
         .catch(() => this.log('绑定处理失败'));
       return;
     }
+    return this.metrics.enter(card, () => this.dispatchFrame(frame, card, id, now));
+  }
+  dispatchFrame(frame, card, id, now) {
+    const body = frame.body;
     // ACK card clicks immediately, independently of slow history scans/new processes.
     if (card) {
-      this.openTextSlot?.close();
+      const event = cardEvent(body.event);
       void this.client.updateTemplateCard(frame,
-        disabledSelectionCard(body.event, this.cards.get(cardEvent(body.event).task_id)))
+        disabledSelectionCard(body.event, this.cards.get(event.task_id)))
         .catch(() => this.log('卡片更新失败，继续处理选择'));
+      if (this.isPriorityCard(event)) {
+        this.runPriority(async () => {
+          this.journal.begin(id);
+          this.metrics.dispatch();
+          const reply = await this.onCard({taskId: event.task_id, optionId: selectedIds(event)[0], optionIds: selectedIds(event), eventKey: event.event_key});
+          await this.send(reply);
+          if (!this.closed) this.journal.finish(id);
+        });
+        return;
+      }
+      this.openTextSlot?.close();
+    } else {
+      const parts = messageParts(body);
+      if (
+        parts.text && !parts.media.length && !body.quote
+        && this.isPriorityMessage(parts.text)
+        && (!this.pendingMedia.length || !this.shouldCoalesceText(parts.text))
+      ) {
+        this.runPriority(async () => {
+          this.journal.begin(id);
+          this.metrics.dispatch();
+          const reply = await this.onMessage(parts.text, [], {media: false}, {quote: ''});
+          await this.send(reply);
+          if (!this.closed) this.journal.finish(id);
+        });
+        return;
+      }
     }
     const parts = card ? null : messageParts(frame.body);
     // Download immediately: URLs expire in five minutes, command queue can be slow.
     const prepared = card ? null : this.prepare(frame.body).then(value => ({value}), () => ({error: true}));
     if (!card && !parts.text && parts.media.length && this.openTextSlot && !this.openTextSlot.closed) {
-      this.openTextSlot.absorb(prepared, now);
+      this.openTextSlot.absorb(prepared, now, id);
       return;
     }
     let slot = null;
@@ -530,20 +813,28 @@ export class WeComTransport {
     this.inbound = this.inbound.then(async () => {
       if (this.closed) return;
       if (card) {
+        this.journal.begin(id);
+        this.metrics.dispatch();
         const event = cardEvent(frame.body.event);
         const reply = await this.onCard({taskId: event.task_id, optionId: selectedIds(event)[0], optionIds: selectedIds(event), eventKey: event.event_key});
         await this.send(reply); return;
       }
       const result = await prepared;
+      if (this.closed) return;
       if (result.error) {await this.send('附件下载失败，本条消息未投递，请重新发送。'); return;}
       const {text, media} = result.value;
-      const expiredCount = this.expirePendingMedia();
+      const expiredCount = this.expirePendingMedia() + (this.expiredCount || 0);
+      this.expiredCount = 0;
       const expiryNotice = expiredCount
         ? `之前的 ${expiredCount} 个附件已超过 5 分钟并过期，已清理，未与本条消息关联。需要处理它们请重新发送附件和说明文字。`
         : '';
       if (!text && media.length) {
+        if (this.pendingMedia.length + media.length > MAX_ATTACHMENTS) {
+          for (const m of media) fs.rmSync(m.local, {force: true});
+          await this.send('一次最多处理 10 个附件，已保留之前的附件，本次新增附件未接收。');
+          return;
+        }
         this.pendingMedia.push(...media.map(item => ({...item, at: now})));
-        this.pendingMedia = this.pendingMedia.slice(-MAX_ATTACHMENTS);
         // 多附件会拆成多条入站消息：防抖合并，只回复一条，按暂存总数区分单个/多个。
         if (expiryNotice) this.ackNotice = expiryNotice;
         clearTimeout(this.ackTimer);
@@ -588,7 +879,7 @@ export class WeComTransport {
       if (expiryNotice) await this.send(expiryNotice);
       const files = [...this.pendingMedia, ...media, ...absorbedMedia];
       if (files.length > MAX_ATTACHMENTS) {
-        for (const m of absorbedMedia) {
+        for (const m of [...media, ...absorbedMedia]) {
           try {fs.unlinkSync(m.local);}
           catch (error) {if (error?.code !== 'ENOENT') this.log('失败批次附件回滚失败，请检查收件目录');}
         }
@@ -598,6 +889,9 @@ export class WeComTransport {
       const ack = {media: false};
       // Quoted text is used only to route the reply to the quoted session, never forwarded to Pi.
       const quote = body.quote?.msgtype === 'text' ? String(body.quote.text?.content || '') : '';
+      if (this.closed) return;
+      this.journal.begin(id, files);
+      this.metrics.dispatch();
       const reply = await this.onMessage(text, files, ack, {quote});
       if (ack.media) this.pendingMedia = [];
       else if (media.length || absorbedMedia.length) {
@@ -605,12 +899,20 @@ export class WeComTransport {
         this.pendingMedia = this.pendingMedia.slice(-MAX_ATTACHMENTS);
       }
       await this.send(reply);
-    }).catch(async () => {this.log('入站处理失败'); await this.send('电脑端处理失败；消息可能未投递，请查询状态后重试。');});
+    }).then(() => {
+      if (this.closed) return;
+      this.journal.media = this.pendingMedia.slice();
+      for (const item of slot?.absorbed || []) this.journal.entries.delete(item.id);
+      this.journal.finish(id);
+    }).catch(async () => {
+      this.log('入站处理失败');
+      await this.send('电脑端处理失败；消息可能未投递，请查询状态后重试。');
+    });
   }
   async prepare(body) {
     const parts = messageParts(body);
     if (parts.media.length > MAX_ATTACHMENTS) throw new Error('too many files');
-    const dir = this.config.inboxDir.replace(/^~(?=\/|$)/, process.env.HOME);
+    const dir = path.resolve(this.config.inboxDir.replace(/^~(?=\/|$)/, process.env.HOME));
     fs.mkdirSync(dir, {recursive: true, mode: 0o700});
     const media = [];
     // 本批独占创建的文件路径。登记时机早于写入完成，任何失败出口都能据此回滚。
@@ -623,25 +925,11 @@ export class WeComTransport {
       catch (error) {if (error?.code !== 'ENOENT') this.log('失败批次附件回滚失败，请检查收件目录');}}};
     try {
       for (const item of parts.media) {
-        const url = new URL(item.url);
-        if (url.protocol !== 'https:') throw new Error('invalid media URL');
-        const {buffer, filename} = await this.client.downloadFile(item.url, item.aeskey);
-        if (buffer.length > MAX_ATTACHMENT_BYTES) throw new Error('file too large');
-        const name = (filename || (item.kind === 'image' ? '图片.png' : '附件.bin')).replace(/[\p{Cc}\p{Cf}/\\]/gu, '_').slice(0, 100);
-        const local = path.join(dir, `${crypto.randomUUID()}-${name}`);
-        // 先独占创建并登记归属，再写入：写入本身可能中途失败（如 ENOSPC），
-        // 那时文件已存在但还没进入 media，只有提前登记才能被 discard 回收。
-        // 'wx' 失败（如 EEXIST）意味着文件不是本批创建的，不得登记、也不得删除。
-        const fd = fs.openSync(local, 'wx', 0o600);
-        owned.add(local);
-        try {fs.writeFileSync(fd, buffer);}
-        catch (error) {
-          // 关闭失败不得掩盖真正的写入错误；fd 最迟随进程退出释放。
-          try {fs.closeSync(fd);} catch {}
-          throw error;
-        }
-        fs.closeSync(fd);
-        media.push({local, name, kind: item.kind, bytes: buffer.length});
+        media.push(await withDownloadSlot(() => {
+          if (this.closed) throw new Error('closed');
+          return this.download(item, dir, owned);
+        }));
+        if (this.closed) throw new Error('closed');
       }
     } catch (error) {discard(); throw error;}
     return {text: parts.text, media};

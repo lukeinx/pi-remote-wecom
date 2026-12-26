@@ -1,3 +1,4 @@
+import {IdleUpgrade, fingerprint, noteBuild} from './operations.mjs';
 // Multi-session engine adapted from pi-remote (MIT).
 // The WeCom transport owns authentication, message dedupe, attachments and durable delivery.
 // TUI loop identities come from the extension; late results never settle another loop.
@@ -264,7 +265,7 @@ async function scanHistory() {
                 const st = await fsp.stat(fp);
                 if (!st.isFile() || st.size === 0)
                     continue;
-                out.push({ file: fp, mtimeMs: st.mtimeMs, group: g });
+                out.push({ file: fp, mtimeMs: st.mtimeMs, stamp: [st.ino, st.size, st.mtimeMs, st.ctimeMs].join(":"), group: g });
             }
             catch { }
         }
@@ -850,6 +851,7 @@ function backgroundOf(sessionFile, sessionId) {
 class TuiTarget extends Target {
     constructor(opts) {
         super("tui", opts);
+        this.deliveries = new Map();
         this.inbox = [];
         this.waiter = null;
         this.lastPoll = Date.now();
@@ -857,20 +859,40 @@ class TuiTarget extends Target {
     get alive() {
         return !this.closed && Date.now() - this.lastPoll < TUI_STALE_MS;
     }
-    deliver(text) {
-        this.inbox.push({ text });
-        if (this.waiter) {
-            const w = this.waiter;
-            this.waiter = null;
-            w();
+    async deliver(text) {
+        if (!this.alive) return { queued: false, error: "终端已断开" };
+        const { run, reused } = this.runForTurn();
+        let receipt;
+        if (this.deliveryClient) {
+            const deliveryId = crypto.randomUUID();
+            const message = { text, deliveryId, expires: Date.now() + 8000 };
+            receipt = new Promise(resolve => {
+                const finish = accepted => {
+                    clearTimeout(timer);
+                    this.deliveries.delete(deliveryId);
+                    resolve(accepted);
+                };
+                const timer = setTimeout(() => finish(null), 8000);
+                this.deliveries.set(deliveryId, { message, finish });
+            });
+        } else {
+            this.inbox.push({ text }); // Older extensions have no receipt protocol.
         }
-        const { run } = this.runForTurn();
-        return { run, queued: this.alive };
+        const wake = this.waiter;
+        this.waiter = null;
+        wake?.();
+        const accepted = receipt ? await receipt : true;
+        if (accepted !== true && !reused && this.run === run && !this.loops.has(run.id)) {
+            run.error = "终端未确认";
+            run.settle();
+        }
+        return { run, queued: accepted === true, uncertain: accepted === null, error: accepted === false ? "Pi 拒绝投递" : "" };
     }
     takeInbox() {
-        const m = this.inbox;
+        const messages = this.inbox;
         this.inbox = [];
-        return m;
+        for (const {message} of this.deliveries.values()) messages.push(message);
+        return messages;
     }
     async listModels() {
         // 旧版扩展只上报 models：检索范围退回同一列表。
@@ -932,6 +954,7 @@ class TuiTarget extends Target {
     }
     close() {
         this.closed = true;
+        for (const d of this.deliveries.values()) d.finish(null);
         for (const r of this.loops.values()) {
             if (r.settled || r === this.run)
                 continue;
@@ -954,16 +977,15 @@ class TuiTarget extends Target {
 }
 let numMap = [];
 const metaCache = new Map();
-async function cachedMeta(file, mtimeMs) {
-    const k = `${file}:${mtimeMs}`;
-    const hit = metaCache.get(k);
-    if (hit)
-        return hit;
+async function cachedMeta(file, stamp) {
+    const hit = metaCache.get(file);
+    if (hit?.stamp === stamp)
+        return hit.meta;
     const meta = await sessionMeta(file);
-    if (metaCache.size > 1200)
-        for (const kk of [...metaCache.keys()].slice(0, 600))
-            metaCache.delete(kk);
-    metaCache.set(k, meta);
+    metaCache.delete(file);
+    metaCache.set(file, { stamp, meta });
+    if (metaCache.size > 4096)
+        metaCache.delete(metaCache.keys().next().value);
     return meta;
 }
 async function metasOf(list, conc = 16) {
@@ -974,7 +996,7 @@ async function metasOf(list, conc = 16) {
             const k = i++;
             if (k >= list.length)
                 return;
-            out[k] = await cachedMeta(list[k].file, list[k].mtimeMs);
+            out[k] = await cachedMeta(list[k].file, list[k].stamp);
         }
     }));
     return out;
@@ -1013,11 +1035,15 @@ function relevance(meta, terms, find) {
 }
 const splitTerms = (s) => String(s || "").toLowerCase().split(/\s+/).filter(Boolean);
 let histStat = { total: 0, matched: 0, find: "", includeSub: false };
+function activeRows() {
+    const live = [...targets.values()].filter((t) => (t.kind !== "tui" ? !t.closed : t.alive));
+    live.sort((a, b) => b.lastActivity - a.lastActivity);
+    return live;
+}
 async function buildList(opts = {}) {
     const find = String(opts.find || "").trim();
     const terms = splitTerms(find);
-    const live = [...targets.values()].filter((t) => (t.kind !== "tui" ? !t.closed : t.alive));
-    live.sort((a, b) => b.lastActivity - a.lastActivity);
+    const live = activeRows();
     const liveFiles = new Set(live.map((t) => t.sessionFile).filter(Boolean));
     const all = (await scanHistory()).filter((h) => !liveFiles.has(h.file));
     const showSub = !!opts.includeSub;
@@ -1492,6 +1518,9 @@ function fmtAborted(t, run) {
         foot: `目录：${dirLabel(t.cwd)} · 运行：${runFor(run)} · 发送 \`状态\` 查看`,
     });
 }
+function unconfirmed(t) {
+    return plainText({ head: "⚠️ 投递状态不确定", subject: t.label(), body: "终端没有确认接收，请先查看会话，避免重复执行。" });
+}
 function fmtNotDelivered(t, error) {
     return plainText({
         head: "⚠️ 未送达",
@@ -1505,8 +1534,10 @@ async function deliverAndWait(t, text, ack) {
     t.lastActivity = Date.now();
     if (!t.name)
         t.hint = promptHint(text);
-    const { run, queued, error } = await t.deliver(text);
-    markAck(ack, queued);
+    const { run, queued, error, uncertain } = await t.deliver(text);
+    markAck(ack, queued || uncertain);
+    if (queued) transport.trackRun(run);
+    if (!queued && uncertain) return unconfirmed(t);
     if (!queued)
         return fmtNotDelivered(t, error);
     const timeout = new Promise((res) => setTimeout(() => res("TIMEOUT"), SYNC_WINDOW_MS));
@@ -1535,10 +1566,11 @@ async function deliverAsync(t, text, ack) {
     t.lastActivity = Date.now();
     if (!t.name)
         t.hint = promptHint(text);
-    const { run, queued, error } = await t.deliver(text);
-    markAck(ack, queued);
+    const { run, queued, error, uncertain } = await t.deliver(text);
+    markAck(ack, queued || uncertain);
+    if (queued) transport.trackRun(run);
     if (!queued)
-        return { notDelivered: true, error };
+        return { notDelivered: true, error, uncertain };
     return watchAsync(t, run);
 }
 function trackLocalTurn(t, prompt) {
@@ -1607,7 +1639,7 @@ function watchAsync(t, run) {
         log(`async ${kind} sha=${sha8(shaOf)} target=${t.key} dur=${human((run.endedAt || Date.now()) - run.startedAt)}` +
             (typeof msg === "string" ? "" : " +md"));
         notePush(t);
-        await trackedPush(msg);
+        await (transport.metrics ? transport.metrics.forRun(run, () => trackedPush(msg)) : trackedPush(msg));
     });
 }
 /** 正在跑的轮次：t.run 已结束时取最近一个未结束的 loop。 */
@@ -1804,7 +1836,7 @@ async function openHistory(t) {
     return rt;
 }
 async function resolveNumber(n) {
-    if (!numMap.length)
+    if (!numMap.length || (n > numMap.length && !histRows(numMap).length))
         await buildList();
     const t = numMap[n - 1];
     if (!t)
@@ -2692,7 +2724,7 @@ function splitDirAndMsg(rest) {
 }
 async function finishCreate(t, msg, media, ack, note = "") {
     bindCurrent(t);
-    await buildList();
+    numMap = activeRows();
     let r = null;
     if (msg || media?.length) {
         try {
@@ -2714,6 +2746,7 @@ async function finishCreate(t, msg, media, ack, note = "") {
         }
     }
     const foot = [`目录：${dirLabel(t.cwd)}`, `类型：${kindOf(t)}`];
+    if (r?.uncertain) return unconfirmed(t);
     if (r?.notDelivered) {
         return plainText({
             head: "⚠️ 首条未送达",
@@ -2899,6 +2932,7 @@ function buildCreatedCard(t, note = "") {
 }
 const PICK_AGAIN = { model: ["模型", "切换模型"], cwd: ["目录", "切换目录"], think: ["思考强度", "切换思考强度"], status: ["状态", "状态"] };
 async function handleCardCallback({ taskId, optionId, optionIds = [] }) {
+    if (restoring) await restoring;
     const pick = cardPicks.get(optionId);
     if (pick?.act === "art") {
         if (pick.taskId !== taskId || Date.now() - pick.at > CARD_TTL_MS)
@@ -2937,6 +2971,8 @@ async function handleCardCallback({ taskId, optionId, optionIds = [] }) {
         const t = [targets.get(pick.targetKey), ...[...targets.values()].filter((x) => pick.sessionId && x.sessionId === pick.sessionId)].find(liveTarget);
         return t ? statusCard(t) : plainText({ head: "⚠️ 查看状态失败", body: "所选会话已关闭。", foot: "发送 `状态` 重新选择" });
     }
+    if (targets.has(pick.targetKey))
+        return applyPick(pick, numMap = activeRows());
     const rows = await buildList({ find: pick.find || "", includeSub: !!pick.includeSub });
     return applyPick(pick, rows);
 }
@@ -2976,6 +3012,7 @@ async function handleRoutePick(pick) {
     return deliverWithMedia(t, pick.held.raw, pick.held.media, null);
 }
 async function handleCommand(text, media = [], ack = { media: false }, { quote = "" } = {}) {
+    if (restoring) await restoring;
     const quoted = await quotedTarget(quote);
     if (quoted?.failed)
         return quoted.failed;
@@ -2996,8 +3033,7 @@ async function handleCommand(text, media = [], ack = { media: false }, { quote =
     if (!parsed) {
         const t = currentTarget();
         if (!t) {
-            const rows = await buildList();
-            const live = liveRows(rows);
+            const live = numMap = activeRows();
             if (!live.length) {
                 return plainText({
                     head: "⚠️ 消息未投递",
@@ -3020,7 +3056,7 @@ async function handleCommand(text, media = [], ack = { media: false }, { quote =
                 task_id: taskId("bind"),
             };
             log(`未绑定会话，暂存消息并退回选择卡（活跃 ${live.length} 个），待选择`);
-            return cardBlock(card, "**消息未投递，请选择会话**", () => renderList(live, rows, "消息未投递"));
+            return cardBlock(card, "**消息未投递，请选择会话**", () => renderList(live, live, "消息未投递"));
         }
         if (quoted?.missed) {
             const live = [...targets.values()].filter((x) => liveTarget(x) && x !== t).sort((a, b) => b.lastActivity - a.lastActivity);
@@ -3044,7 +3080,7 @@ async function handleCommand(text, media = [], ack = { media: false }, { quote =
     if (cmd === "mute")
         return muteAll();
     if (cmd === "ls")
-        return buildLsCard(await buildList());
+        return buildLsCard(numMap = activeRows());
     if (cmd === "h") {
         const m = /^(?:all|全部)(?:\s+|$)(.*)$/i.exec(rest || "");
         return buildHistCard(await buildList({ find: m ? m[1] : rest, includeSub: !!m }));
@@ -3150,9 +3186,10 @@ async function handleCommand(text, media = [], ack = { media: false }, { quote =
 }
 /** 企微重启：回执发出后向自身发 SIGTERM，走优雅退出，由 launchd KeepAlive 拉起。 */
 function restartDaemon(rest) {
+    if (/^(idle|空闲|cancel|取消)$/i.test(rest)) return requestUpgrade(/^(cancel|取消)$/i.test(rest));
     const force = /^(force|强制)$/i.test(rest);
     if (rest && !force)
-        return plainText({ head: "⚠️ 用法", body: "`重启` 或 `重启 force`（force 会中断正在运行的任务）" });
+        return plainText({ head: "⚠️ 用法", body: "`重启` 、`重启 idle`、`重启 cancel` 或 `重启 force`（force 会中断正在运行的任务）" });
     if (process.env.XPC_SERVICE_NAME !== "dev.pi-remote-wecom.daemon") {
         return plainText({ head: "⚠️ 无法重启", body: "当前不是 launchd 托管运行，退出后无人拉起。", foot: "请在电脑上手动重启" });
     }
@@ -3165,7 +3202,11 @@ function restartDaemon(rest) {
         });
     }
     log(`收到重启命令 force=${force} busy=${busy.length}`);
-    setTimeout(() => process.kill(process.pid, "SIGTERM"), 1500).unref?.();
+    setTimeout(() => {
+        // A new task can arrive while the restart receipt is being sent.
+        if (force || readyToUpgrade()) process.emit("SIGTERM");
+        else upgrade.request();
+    }, 1500).unref?.();
     return plainText({ head: "🔄 正在重启", body: "约 10 秒后自动重连，连上后会收到一条确认。", foot: "终端会话会自动重连" });
 }
 // 只按连接判失联：委派 subagent、长命令期间扩展没有心跳，按静默时长判会误杀正常任务。
@@ -3227,6 +3268,67 @@ function json(res, code, obj) {
     res.writeHead(code, { "content-type": "application/json; charset=utf-8", "content-length": b.length });
     res.end(b);
 }
+const build = fingerprint(path.dirname(fileURLToPath(import.meta.url)));
+function readyToUpgrade() {
+    if (shuttingDown || !transport.canUpgrade() || uiPending.size) return false;
+    if (restoring || localCommands || uiParked.size || inflightPushes.size) return false;
+    for (const t of targets.values()) {
+        if (t.busy || t.starting || t.deliveries?.size || t.pendingCmds?.size || t.inbox?.length) return false;
+    }
+    return true;
+}
+const upgrade = new IdleUpgrade(readyToUpgrade, () => {
+    log('空闲检查通过，开始切换');
+    process.emit("SIGTERM");
+}, {onError: () => log('空闲检查失败，取消切换')});
+function requestUpgrade(cancel) {
+    if (cancel) return upgrade.cancel();
+    if (!(process.env.XPC_SERVICE_NAME === "dev.pi-remote-wecom.daemon")) return '未由系统服务托管，无法自动切换。';
+    return upgrade.request();
+}
+
+let localCommands = 0;
+let restoring = null;
+const resumeFile = path.join(DIR, "resume-rpc.json");
+const ownerKey = () => crypto.createHash("sha256").update(JSON.stringify([CFG.botId, CFG.ownerUserId])).digest("hex");
+
+// One-shot handoff of the current idle RPC only. Never restore a TUI as a
+// background writer, replay a prompt, or guess by title/list position.
+function saveResume() {
+    const t = currentTarget();
+    try {
+        fs.rmSync(resumeFile, {force: true});
+        if (t?.kind !== "rpc" || t.busy || t.starting || !t.sessionFile ||
+            !t.sessionId || t.sessionId !== currentSessionId || !CFG.ownerUserId) return;
+        const tmp = resumeFile + "." + process.pid;
+        fs.writeFileSync(tmp, JSON.stringify({at: Date.now(), owner: ownerKey(), id: t.sessionId, file: t.sessionFile}), {mode: 0o600});
+        fs.renameSync(tmp, resumeFile);
+    } catch { log("未能保存后台会话交接记录"); }
+}
+async function resumeCurrent() {
+    if (!fs.existsSync(resumeFile)) return;
+    try {
+        const raw = fs.readFileSync(resumeFile, "utf8");
+        fs.unlinkSync(resumeFile);
+        const r = JSON.parse(raw);
+        const age = Date.now() - r.at;
+        if (!currentSessionId || r.id !== currentSessionId || !(age >= 0 && age <= 300000)
+            || !CFG.ownerUserId || r.owner !== ownerKey()) return;
+        const file = fs.realpathSync(r.file);
+        if (!file.startsWith(fs.realpathSync(SESSIONS_ROOT) + path.sep) || !file.endsWith(".jsonl")) return;
+        const meta = await sessionMeta(file);
+        if (meta.id !== r.id || meta.sub || currentTarget() || shuttingDown) return;
+        const rt = await openHistory({...meta, sessionFile: file});
+        if (rt.failed || rt.sessionId !== r.id || rt.closed || currentSessionId !== r.id || shuttingDown) {
+            if (!rt.failed && !rt.closed) rt.close();
+            log("后台会话未接回，保留历史记录");
+            return;
+        }
+        currentKey = rt.key;
+        log("已按会话 ID 接回当前后台会话");
+    } catch { log("后台会话交接记录不可用，保留历史记录"); }
+}
+
 const server = http.createServer((req, res) => {
     void handleHttp(req, res).catch(() => {
         if (!res.headersSent)
@@ -3240,11 +3342,13 @@ async function handleHttp(req, res) {
     const p = url.pathname;
     if (req.headers["x-pi-token"] !== TOKEN)
         return json(res, 403, { error: "forbidden" });
+    if (p === "/upgrade" && req.method === "POST")
+        return json(res, 200, {reply: requestUpgrade(url.searchParams.has("cancel"))});
     if (p === "/health" && req.method === "GET") {
         return json(res, 200, {
-            ok: true, service: "pi-remote-wecom", version: VERSION, pid: process.pid,
+            ok: true, service: "pi-remote-wecom", version: VERSION, pid: process.pid, build, upgradePending: upgrade.pending, restoring: Boolean(restoring),
             ...transport.status(),
-            targets: [...targets.values()].filter(t => t.kind === "tui" ? t.alive : !t.closed).map(t => ({ key: t.key, kind: t.kind, name: t.name, cwd: t.cwd, busy: t.busy })),
+            targets: [...targets.values()].filter(t => t.kind === "tui" ? t.alive : !t.closed).map(t => ({ key: t.key, kind: t.kind, name: t.name, cwd: t.cwd, busy: t.busy, receipts: Boolean(t.deliveryClient) })),
             current: currentKey,
         });
     }
@@ -3309,13 +3413,27 @@ async function handleHttp(req, res) {
             t.ctxPercent = typeof o.ctxPercent === "number" && Number.isFinite(o.ctxPercent) && o.ctxPercent >= 0 ? o.ctxPercent : null;
         if (o.contextWindow > 0)
             t.contextWindow = o.contextWindow;
+        const client = typeof o.deliveryClient === "string" ? o.deliveryClient : "";
+        if (client !== t.deliveryClient) {
+            for (const d of t.deliveries.values()) d.finish(null);
+            t.deliveryClient = client;
+        }
         t.pid = o.pid || t.pid;
         t.lastPoll = Date.now();
         t.lastActivity = Date.now();
         if (currentSessionId && t.sessionId === currentSessionId)
             currentKey = t.key;
-        await buildList();
+        numMap = activeRows();
         return json(res, 200, { ok: true, key: t.key, tunnel: transport.connected, handedOff });
+    }
+    if (p === "/delivery-ack" && req.method === "POST") {
+        let o;
+        try { o = JSON.parse(await readBody(req)); }
+        catch { return json(res, 400, { error: "bad json" }); }
+        const receipt = targets.get(o?.key)?.deliveries?.get(o?.deliveryId);
+        if (!receipt || typeof o.accepted !== "boolean") return json(res, 200, {ok: false});
+        receipt.finish(o.accepted);
+        return json(res, 200, {ok: true});
     }
     if (p === "/poll" && req.method === "GET") {
         const t = targets.get(url.searchParams.get("key"));
@@ -3323,12 +3441,15 @@ async function handleHttp(req, res) {
             return json(res, 410, { error: "unknown target" });
         t.closed = false;
         t.lastPoll = Date.now();
+        const client = url.searchParams.get("client") || "";
         const flush = () => {
+            if (client !== t.deliveryClient)
+                return json(res, 410, {error: "client changed"});
             if (res.writableEnded)
                 return;
             json(res, 200, { messages: t.takeInbox(), tunnel: transport.connected });
         };
-        if (t.inbox.length)
+        if (t.inbox.length || t.deliveries.size)
             return flush();
         const timer = setTimeout(flush, POLL_HOLD_MS);
         const waiter = () => { clearTimeout(timer); flush(); };
@@ -3590,6 +3711,7 @@ async function handleHttp(req, res) {
         return json(res, 200, { ok: true });
     }
     if (p === "/command" && req.method === "POST") {
+        localCommands++;
         try {
             const body = JSON.parse(await readBody(req));
             const ack = { media: false };
@@ -3598,7 +3720,7 @@ async function handleHttp(req, res) {
         }
         catch {
             return json(res, 400, { error: "command failed" });
-        }
+        } finally { localCommands--; }
     }
     return json(res, 404, { error: "not found" });
 }
@@ -3611,11 +3733,16 @@ function shouldCoalesceText(text) {
 transport = new WeComTransport({ config: CFG, dir: DIR, log,
     onMessage: handleCommand, onCard: handleCardCallback, onBind: saveOwner,
     shouldCoalesceText,
+    recoveryKey: text => parseCmd(text) || uiPending.size || pushedKeys.some(key => key !== currentKey) ? null : currentSessionId,
+    isPriorityCard: event => /^task_ui_/.test(event?.task_id || ""),
+    isPriorityMessage: text => ["stop", "status", "help"].includes(parseCmd(text)?.cmd),
     onKickExhausted: msg => notifyDesktop("Pi Remote 已断开", msg) });
 server.on("error", error => { log(`监听失败 ${error.code}`); transport.stop(); process.exit(1); });
 server.listen(PORT, HOST, () => {
-    transport.start();
+    noteBuild(DIR, build);
     loadCurrent();
+    restoring = resumeCurrent().finally(() => { restoring = null; });
+    transport.start();
     log(`daemon up ${HOST}:${PORT} pid=${process.pid}` +
         (currentSessionId ? ` current=${currentSessionId.slice(0, 8)}` : ""));
 });
@@ -3626,6 +3753,8 @@ for (const sig of ["SIGINT", "SIGTERM"]) {
             return;
         log(`daemon down (${sig})`);
         shuttingDown = true;
+        upgrade.cancel();
+        saveResume();
         transport.drain(); // 停机即拒收新入站，避免换主人时旧进程在宽限期内仍受理
         const pending = [];
         for (const t of [...targets.values()]) {
@@ -3650,7 +3779,7 @@ for (const sig of ["SIGINT", "SIGTERM"]) {
             transport.stop();
             process.exit(0);
         };
-        void done.then(() => bye("回执已发完"));
+        void done.then(() => transport.waitIdle()).then(() => transport.flush()).then(() => bye("回执已发完"));
         setTimeout(() => bye(`${SHUTDOWN_GRACE_MS}ms 硬限`), SHUTDOWN_GRACE_MS);
     });
 }

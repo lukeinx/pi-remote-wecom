@@ -91,7 +91,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
   };
   await until(async()=>{try {return (await api('/health')).connected;} catch {if (child.exitCode !== null) throw Error(errors); return false;}});
   const unauthorized = await fetch(`http://127.0.0.1:${port}/health`); assert.equal(unauthorized.status,403);
-  const a = await api('/register',{mode:'tui',sessionId:'A',sessionName:'会话A',cwd:dir,model:'test-model',ctxPercent:9.8,contextWindow:1000000});
+  const a = await api('/register',{mode:'tui',sessionId:'A',deliveryClient:'client-A',sessionName:'会话A',cwd:dir,model:'test-model',ctxPercent:9.8,contextWindow:1000000});
   const b = await api('/register',{mode:'tui',sessionId:'B',sessionName:'会话B',cwd:dir});
   assert.notEqual(a.key,b.key);
   let seq=0;
@@ -106,7 +106,12 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
   assert.equal(unbound.title,'✉️ 发给哪个会话？'); assert.match(unbound.desc,/选择后投递 · 消息内容：未绑定时发的/);
   const pickUnbound=()=>socket.send(JSON.stringify({cmd:'aibot_event_callback',headers:{req_id:`card-${++seq}`},body:{msgid:`card-${seq}`,aibotid:'test-bot',chattype:'single',from:{userid:'owner'},msgtype:'event',event:{eventtype:'template_card_event',template_card_event:{task_id:unbound.task_id,selected_items:{selected_item:[{question_key:unbound.task_id,option_ids:{option_id:[unbound.options.find(o=>o.text.includes('会话A')).id]}}]}}}}}));
   pickUnbound();
-  assert.ok(await until(async()=>(await api(`/poll?key=${a.key}`)).messages?.find(m=>m.text==='未绑定时发的')));
+  const pollUrl = `/poll?key=${a.key}&client=client-A`;
+  const first = await until(async()=>(await api(pollUrl)).messages?.find(m=>m.text==='未绑定时发的'));
+  assert.ok(first.deliveryId);
+  assert.equal((await api(pollUrl)).messages[0].deliveryId, first.deliveryId);
+  assert.equal((await api('/delivery-ack',{key:b.key,deliveryId:first.deliveryId,accepted:true})).ok,false);
+  assert.equal((await api('/delivery-ack',{key:a.key,deliveryId:first.deliveryId,accepted:true})).ok,true);
   assert.equal((await api('/health')).current,a.key);
   await api('/turn',{key:a.key,runId:'u-A1',local:false,prompt:'未绑定时发的'});
   await api('/result',{key:a.key,runId:'u-A1',text:'未绑定投递结果'});
@@ -239,6 +244,11 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
   const history=await api('/command',{text:'历史会话 可检索'});
   assert.equal(history.reply.card.options.length,20); // no legacy 1000-character truncation
   const names=history.reply.card.options.map(o=>o.text); assert.ok(names.every(n=>n.includes('可检索')));
+  const changed = path.join(agentDir,'sessions','project','1.jsonl');
+  fs.appendFileSync(changed, JSON.stringify({type:'session_info',name:'更新后的标题'})+'\n');
+  const renamed = await api('/command',{text:'历史会话 更新后的标题'});
+  assert.equal(renamed.reply.card.options.length,1);
+  assert.match(renamed.reply.card.options[0].text,/更新后的标题/);
   const rel=await api('/command',{text:'历史会话 相关性目标'});
   assert.deepEqual(rel.reply.card.options.map(o=>o.text.includes('相关性目标会话')),[true,false]);
   // Used/forged task id cannot select an arbitrary option.
@@ -572,7 +582,7 @@ test('真实 SDK + daemon：未填 userid 启动，绑定码绑定后写回配�
   assert.equal(cfg.localPort, port); assert.equal(cfg.secret, 'test-secret');
 });
 
-test('真实 daemon：手机「重启」命令走优雅退出并在重新拉起后主动通知', {timeout: 40000}, async t => {
+test('真实 daemon：手机「重启」命令走优雅退出并在重新拉起后主动通知', {timeout: 55000}, async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-wecom-restart-'));
   const port = await freePort();
   const server = new WebSocketServer({host:'127.0.0.1',port:0});
@@ -583,7 +593,7 @@ test('真实 daemon：手机「重启」命令走优雅退出并在重新拉起�
     if (frame.cmd === 'aibot_send_msg') sent.push(frame.body);
     ws.send(JSON.stringify({headers:frame.headers,errcode:0,errmsg:'ok'}));
   });});
-  fs.writeFileSync(path.join(dir,'config.json'),JSON.stringify({botId:'test-bot',secret:'test-secret',ownerUserId:'owner',localPort:port,
+  fs.writeFileSync(path.join(dir,'config.json'),JSON.stringify({botId:'test-bot',secret:'test-secret',ownerUserId:'owner',localPort:port,piBin:path.join(dir,'pi.mjs'),
     wsUrl:`ws://127.0.0.1:${server.address().port}`,agentDir:path.join(dir,'agent'),terminal:'none',inboxDir:path.join(dir,'inbox')}));
   fs.writeFileSync(path.join(dir,'.token'),'local-token');
   // 重启命令要求 launchd 托管，测试里用同名环境变量模拟。
@@ -619,6 +629,46 @@ test('真实 daemon：手机「重启」命令走优雅退出并在重新拉起�
   sendText('r2','帮助');
   await until(()=>sent.some(b=>b.markdown?.content?.includes('命令表')));
   assert.equal(sent.filter(b=>b.markdown?.content?.includes('已重启')).length, afterNotice);
+  // A TUI run starting *after* an upgrade request must postpone shutdown.
+  const api = async (url, body) => (await fetch(`http://127.0.0.1:${port}${url}`, {
+    method: 'POST', headers: {'x-pi-token':'local-token','content-type':'application/json'}, body: JSON.stringify(body),
+  })).json();
+  const folder = path.join(dir,'agent','sessions','sample');
+  fs.mkdirSync(folder, {recursive:true});
+  const file = path.join(folder,'session.jsonl');
+  fs.writeFileSync(file, JSON.stringify({type:'session',id:'unique-current',cwd:dir})+'\n');
+  const fakePi = path.join(dir,'pi.mjs');
+  fs.writeFileSync(fakePi, `#!/usr/bin/env node
+import readline from 'node:readline';
+import fs from 'node:fs';
+const sessionFile = process.argv.at(-1);
+for await (const line of readline.createInterface({input:process.stdin})) {
+ const c = JSON.parse(line);
+ fs.appendFileSync('commands',c.type+'\\n');
+ console.log(JSON.stringify({type:'response',id:c.id,command:c.type,success:true,
+   data:{sessionId:'unique-current',sessionFile,sessionName:'same-name'}}));
+}
+`,{mode:0o700});
+  await api('/command',{text:'h'});
+  await api('/command',{text:'select 1'});
+  assert.ok((await health()).current);
+  const {key} = await api('/register',{mode:'tui',sessionId:'different',sessionName:'same-name',cwd:dir,deliveryClient:'client'});
+  sendText('u1','重启 idle');
+  await until(async () => (await health()).upgradePending);
+  await delay(900);
+  await api('/turn',{key,runId:'late',local:true,prompt:'keep going'});
+  await delay(3800);
+  assert.equal(child.exitCode,null);
+  assert.ok((await health()).targets.some(x=>x.busy && x.receipts));
+  await api('/result',{key,runId:'late',text:'ok'});
+  await until(()=>child.exitCode !== null, 10000);
+  assert.ok(fs.existsSync(path.join(dir,'resume-rpc.json')));
+  child = spawnDaemon();
+  await until(async()=>{try {const h=await health(); return h.connected && !h.restoring && h.targets.some(x=>x.key===h.current && x.kind==='rpc');} catch {return false;}});
+  assert.equal(fs.readFileSync(path.join(dir,'.current'),'utf8').trim(),'unique-current');
+  assert.ok(!fs.existsSync(path.join(dir,'resume-rpc.json')));
+  assert.doesNotMatch(fs.readFileSync(path.join(dir,'commands'),'utf8'),/prompt/);
+
 });
 
 test('真实 daemon：运行中提醒带当前动作，连接在时不按静默回收，断开后判失联', {timeout: 30000}, async t => {

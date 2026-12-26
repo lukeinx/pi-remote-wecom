@@ -60,6 +60,7 @@ On your phone, select a session and send a message to continue it. Quote a pushe
 | `think [level]` | Switch the current session's thinking level; the list only shows levels the current model supports |
 | `compact [note]` | Manually compact the current session's context; the optional note guides the summary. Not allowed while running; auto-compaction stays with Pi |
 | `cd [alias]` | Pick the default directory for new sessions from your directory aliases (default `~`); existing sessions are unaffected |
+| `restart idle` / `restart cancel` | Schedule or cancel a restart when tasks and delivery queues are idle. The current idle background session resumes by ID. Use `pi-remote-wecom metrics` locally for recent latency percentiles. |
 | `restart [force]` | Restart the remote-control daemon (loads new code); refused while a task is running unless `force` is given |
 | `status` | Show the current session's status: directory and branch, model and thinking level, context, cost, and statuses set by other extensions via `setStatus`, optionally limited by the `statusKeys` allowlist in config (built-in footer layout; no footer extension required) |
 | `remote` / `mute` | Leaving the computer: `remote` (`关注`) watches every running terminal task and pushes each result when it finishes. Back at the computer: `mute` (`取关`, `取消关注`, `静音`) stops pushing tasks started on the computer, including running ones; phone-initiated tasks are still pushed. Mute lasts until `remote`, switching sessions on the phone, or a daemon restart |

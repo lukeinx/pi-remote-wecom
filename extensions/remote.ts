@@ -12,7 +12,7 @@ type Runtime = {
   phone: boolean; uiWaits: Map<string, (answer: Json) => void>; uiReqs: Map<string, Json>;
   asking: Asking[]; tools: Map<string, string>;
   /** 打开的是后台仍在运行的会话：等它结束后再交给终端。 */
-  waiting: boolean;
+  waiting: boolean; deliveryClient: string;
 };
 /** 正在执行的提问工具，供 ui.custom 识别：pi 示例 question / questionnaire，以及 AskUserQuestion 类（questions[].question）。 */
 type Asking = {toolCallId: string; kind: 'question' | 'questionnaire' | 'auq'; args: Json};
@@ -354,6 +354,7 @@ export default function remote(pi: ExtensionAPI, opts: {autoName?: () => boolean
   }
   const paintLink = (r: Runtime, up: unknown) => up ? status(r, '已连接', 'green') : status(r, '企微未连接 · /remote', 'orange');
   const registration = (r: Runtime, origin = '') => ({
+    deliveryClient: r.deliveryClient,
     sessionFile: r.ctx.sessionManager.getSessionFile() || '',
     sessionId: r.ctx.sessionManager.getSessionId(), sessionName: pi.getSessionName() || '',
     cwd: r.ctx.cwd, pid: process.pid, mode: 'tui', origin, ...meta(r.ctx), ...selectableModels(r.ctx),
@@ -383,7 +384,8 @@ export default function remote(pi: ExtensionAPI, opts: {autoName?: () => boolean
     const r: Runtime = {ctx, cancelled: false, cancel: new AbortController(), key: null,
       token: '', port: cfg.localPort, statusKey: cfg.statusKey, runId: null, text: '',
       toolCalls: 0, queued: 0, stopped: false, error: '', lastBeat: 0, sentTool: '', phone: false, uiWaits: new Map(), uiReqs: new Map(), asking: [], tools: new Map(),
-      waiting: false};
+      waiting: false, deliveryClient: randomUUID()};
+    const deliveries = new Map<string, boolean>();
     active = r;
     extStatuses.clear(); // 新会话/重载时 Pi 已清空 footer 状态
     patchUi(ctx.ui);
@@ -425,7 +427,7 @@ export default function remote(pi: ExtensionAPI, opts: {autoName?: () => boolean
           // daemon 对已登记的 reqId 忽略重发；重启后的新 daemon 则重新出卡片并重新计时。
           for (const body of r.uiReqs.values()) await call(r, '/ui-request', {key: r.key, ...body});
         }
-        const response = await call(r, `/poll?key=${encodeURIComponent(r.key!)}`, undefined, 40000);
+        const response = await call(r, `/poll?key=${encodeURIComponent(r.key!)}&client=${r.deliveryClient}`, undefined, 40000);
         if (r.cancelled) break;
         // 轮询失败只重新注册：daemon 若仍在，uiPending 与 target 都会保留，手机晚到的答案照样生效；
         // daemon 重启则由本地兜底计时处理。
@@ -488,11 +490,23 @@ export default function remote(pi: ExtensionAPI, opts: {autoName?: () => boolean
             continue;
           }
           if (typeof msg.text !== 'string' || !msg.text) continue;
-          r.queued++;
-          if (r.runId) r.phone = true; // 本地轮次中途插入手机消息：与 daemon 一样视为手机轮次
-          try {pi.sendUserMessage(msg.text, {deliverAs: 'followUp'});}
-          catch {r.queued--; await call(r, '/deliver-failed', {key: r.key, error: 'Pi 拒绝投递'}); continue;}
-          ctx.ui.notify('收到手机消息', 'info');
+          const id = msg.deliveryId;
+          let accepted = deliveries.get(id);
+          if (accepted === undefined) {
+            if (id && Date.now() > msg.expires) continue;
+            r.queued++;
+            const phone = r.phone;
+            if (r.runId) r.phone = true;
+            try {pi.sendUserMessage(msg.text, {deliverAs: 'followUp'}); accepted = true;}
+            catch {r.queued--; r.phone = phone; accepted = false;}
+            if (id) {
+              deliveries.set(id, accepted);
+              if (deliveries.size > 1024) deliveries.delete(deliveries.keys().next().value!);
+            }
+            if (accepted) ctx.ui.notify('收到手机消息', 'info');
+          }
+          if (id) await call(r, '/delivery-ack', {key: r.key, deliveryId: id, accepted});
+          else if (!accepted) await call(r, '/deliver-failed', {key: r.key, error: 'Pi 拒绝投递'});
         }
       }
     })().catch(() => status(r, '连接异常 · /reload', 'red'));

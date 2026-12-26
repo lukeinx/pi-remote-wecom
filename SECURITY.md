@@ -9,7 +9,7 @@ This extension allows the bound WeCom account to operate local Pi sessions with 
 - During phone-initiated tasks, extension confirmations are forwarded to WeCom. With the default `remoteConfirm: "ask-then-allow"`, an unanswered confirmation is approved after `remoteConfirmTimeoutMs`; `allow` approves without asking. Use `ask` if extensions such as computer control must never proceed unattended.
 - Prompts and attachments are sent to the model configured for the selected Pi session. Unless disabled with `/remote name off`, naming sends up to 500 characters of the first input to the naming model (Pi's default model unless another one is chosen).
 - Logs, received files, and results are retained locally and may contain private information. Redact them before sharing and clean up files as needed.
-- Outbound delivery retries can produce duplicates if an acknowledgement is lost. An incoming message recorded before a daemon crash is not automatically replayed. Check session state before resending work.
+- Outbound delivery retries can produce duplicates if an acknowledgement is lost. The local inbound journal (mode 0600) can contain pending text and attachment paths. Recovery may replay a single unsubmitted plain message within five minutes when its route is unchanged. Check session state before resending uncertain work.
 
 Report vulnerabilities privately to the repository maintainer. If a private reporting channel is not available, request a contact without posting exploit details or private data in a public issue.
 
@@ -27,6 +27,8 @@ Report vulnerabilities privately to the repository maintainer. If a private repo
 - 用户文字、附件和命令会交给所选 Pi 模型处理；未用 `/remote name off` 关闭自动命名时，首条输入最多 500 字符会发给命名模型（未单独选择时为 Pi 默认模型）。请使用适合所处理数据的模型服务。
 - 收件文件、结果和日志默认保留；日志可能包含目录、会话名、部分输入与错误信息。分享排障材料前应自行脱敏。
 - 首次配置界面的 Secret 输入不遮罩。凭证疑似泄露时，在企微机器人管理端重置 Secret，再运行 `/remote setup`；需要撤销本机 token 时先停止 daemon，删除运行目录的 `.token` 后重启并在 Pi 执行 `/reload`。
+
+- 重启时只自动恢复 5 分钟内、目标未变、尚未开始投递且没有附件或引用歧义的单条普通文字。命令和审批不自动重放。若收到投递状态不确定的提示，请先查看会话再决定是否重发。待补充说明的附件可跨重启保留 5 分钟。运行目录中的 `inbound-*.json` 按机器人和主人隔离，可能包含待处理的文字和附件路径，处理完即清除。
 
 依赖锁定于 `package-lock.json`。提交前运行 `npm run check`，发布前另运行 `npm audit --omit=dev`。敏感信息检查仅覆盖常见模式，可通过 `PI_REMOTE_SENSITIVE_WORDS_FILE` 指定仓库外的个人关键词文件（每行一条，不打印命中内容）；它不能替代人工审查或历史扫描。
 

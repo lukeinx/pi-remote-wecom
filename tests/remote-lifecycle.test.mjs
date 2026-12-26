@@ -63,7 +63,9 @@ test('TUI 扩展只中断指定轮次；重载取消旧轮询，不向新会话�
   assert.equal(calls.filter(x=>x.endpoint==='/result').length,1);
   await hooks.get('session_shutdown')();assert.ok(polls[2].signal.aborted);
   await hooks.get('session_start')({},ctx);await until(()=>polls.length===4);
-  polls[2].reply([{text:'旧会话迟到消息'}]);polls[3].reply([{text:'新会话消息'}]);
+  polls[2].reply([{text:'旧会话迟到消息'}]);const msg = {text:'新会话消息', deliveryId:'delivery-a', expires:Date.now()+5000};
+  polls[3].reply([msg,msg]);
+  await until(()=>calls.filter(x=>x.endpoint==='/delivery-ack' && x.body.accepted).length===2);
   await until(()=>messages.length===1);assert.deepEqual(messages,['新会话消息']);
 });
 test('TUI 扩展：手机轮次的弹窗转到手机，谁先答用谁；本地轮次原样透传',async t=>{

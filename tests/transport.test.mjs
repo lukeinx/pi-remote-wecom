@@ -151,25 +151,24 @@ test('写入中途失败（如 ENOSPC）回滚本批文件，不留下残片', a
   let n = 0;
   f.client.downloadFile = async () => ({buffer: Buffer.from('first'), filename: `f${++n}.bin`});
   // 第二件：先真实写入部分字节再抛错，模拟「文件已创建且不完整」的中途失败。
-  const realWriteFileSync = fs.writeFileSync;
+  const open = fs.promises.open;
   let calls = 0;
-  fs.writeFileSync = (fd, data, ...rest) => {
-    if (++calls === 2) {
-      realWriteFileSync(fd, Buffer.from(data).subarray(0, 1));
-      const error = new Error('ENOSPC during write');
-      error.code = 'ENOSPC';
-      throw error;
-    }
-    return realWriteFileSync(fd, data, ...rest);
+  fs.promises.open = async (...args) => {
+    const fd = await open(...args);
+    if (++calls === 2) fd.writeFile = async data => {
+      await fd.write(Buffer.from(data).subarray(0, 1));
+      throw Object.assign(new Error('ENOSPC during write'), {code: 'ENOSPC'});
+    };
+    return fd;
   };
-  t.after(() => {fs.writeFileSync = realWriteFileSync;});
+  t.after(() => {fs.promises.open = open;});
   const body = {msgid: 'm', aibotid: 'test-bot', chattype: 'single', from: {userid: 'owner'},
     msgtype: 'mixed', mixed: {msg_item: [
       {msgtype: 'file', file: {url: 'https://example.test/1', aeskey: 'k'}},
       {msgtype: 'file', file: {url: 'https://example.test/2', aeskey: 'k'}},
     ]}};
   await assert.rejects(f.transport.prepare(body), /ENOSPC/);
-  fs.writeFileSync = realWriteFileSync;
+  fs.promises.open = open;
   // 第一件（已写完）与第二件（半写残片）都必须被清掉。
   assert.deepEqual(fs.readdirSync(inbox), []);
   assert.equal(calls, 2);
